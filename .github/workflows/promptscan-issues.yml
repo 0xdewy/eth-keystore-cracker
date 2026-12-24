@@ -1,0 +1,108 @@
+name: PromptScan Issues & PRs
+
+on:
+  issues:
+    types: [opened, edited]
+  pull_request_target:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  scan-outsider-text:
+    runs-on: ubuntu-latest
+    # Only scan submissions from external users (skip repo owner/members/collaborators and bots)
+    if: >-
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+        github.event.comment.author_association ||
+        github.event.issue.author_association ||
+        github.event.pull_request.author_association) &&
+      !endsWith(github.actor, '[bot]')
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install promptscan (CPU)
+        run: |
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet promptscan
+      - name: Cache Hugging Face model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: promptscan-issues-hf-v1
+      - name: Scan untrusted title/body
+        id: scan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ITEM_TITLE: ${{ github.event.issue.title || github.event.pull_request.title || '' }}
+          ITEM_BODY: ${{ github.event.comment.body || github.event.issue.body || github.event.pull_request.body || '' }}
+          ITEM_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          title = os.environ.get("ITEM_TITLE", "")
+          body = os.environ.get("ITEM_BODY", "")
+          text = f"{title}\n\n{body}".strip() if os.environ.get("EVENT_NAME") != "issue_comment" else body.strip()
+          if not text:
+              sys.exit(0)
+
+          proc = subprocess.run(
+              ["promptscan", "--device", "cpu", "--fail-on", "all", "--json", "-"],
+              input=text,
+              text=True,
+              capture_output=True,
+              check=False,
+          )
+          if proc.returncode == 0:
+              print("Clean: no prompt injection or hidden Unicode detected.")
+              sys.exit(0)
+          if proc.returncode != 1:
+              print(proc.stderr, file=sys.stderr)
+              sys.exit(proc.returncode)
+
+          findings = []
+          try:
+              data = json.loads(proc.stdout)
+              findings = data.get("findings", data) if isinstance(data, dict) else data
+          except Exception:
+              pass
+
+          kinds = sorted({f.get("kind", "injection") for f in findings if isinstance(f, dict)}) or ["injection"]
+          scores = [f.get("score") for f in findings if isinstance(f, dict) and isinstance(f.get("score"), (int, float))]
+          score_note = f" (max score: `{max(scores):.4f}`)" if scores else ""
+          hidden_note = " Contains hidden HTML comment (`<!-- ... -->`) invisible in GitHub's UI." if "<!--" in text else ""
+
+          repo = os.environ["REPO"]
+          num = os.environ["ITEM_NUMBER"]
+          subprocess.run(
+              ["gh", "label", "create", "prompt-injection", "--color", "B60205",
+               "--description", "Flagged by promptscan as potential prompt injection",
+               "--repo", repo],
+              check=False,
+              capture_output=True,
+          )
+          subprocess.run(
+              ["gh", "issue", "edit", num, "--add-label", "prompt-injection", "--repo", repo],
+              check=False,
+          )
+          msg = (
+              f"**PromptScan alert:** potential prompt injection or hidden Unicode detected in this "
+              f"submission (`{', '.join(kinds)}`{score_note}).{hidden_note}\n\n"
+              f"Maintainers: inspect the raw Markdown before letting any AI agent or automated workflow process this thread."
+          )
+          subprocess.run(
+              ["gh", "issue", "comment", num, "--body", msg, "--repo", repo],
+              check=False,
+          )
+          print(msg)
+          sys.exit(1)
+          PY
